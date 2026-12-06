@@ -1,0 +1,127 @@
+name: Docker Security & Hardening CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit-tests:
+    name: Hadolint, Compose Validation & Pytest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint API Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: services/api-python/Dockerfile
+          config: .hadolint.yaml
+
+      - name: Lint Edge NGINX Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: services/edge-nginx/Dockerfile
+          config: .hadolint.yaml
+
+      - name: Validate docker-compose.yml schema
+        run: docker compose config --quiet
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Dev/Test Dependencies & Run Pytest
+        working-directory: services/api-python
+        run: |
+          pip install -r requirements-dev.txt
+          PYTHONPATH=. pytest -v
+
+  build-scan-sbom:
+    name: Build Images, Trivy CVE Gate & CycloneDX SBOM
+    needs: lint-and-unit-tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: api-python
+            context: services/api-python
+          - name: edge-nginx
+            context: services/edge-nginx
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Hardened Image (${{ matrix.name }})
+        run: docker build -t "local/${{ matrix.name }}:ci" "${{ matrix.context }}"
+
+      - name: Verify Test Packages Excluded from Production Image
+        if: matrix.name == 'api-python'
+        run: |
+          if docker run --rm --entrypoint python "local/${{ matrix.name }}:ci" -c "import pytest" 2>/dev/null; then
+            echo "ERROR: pytest leaked into production image!"
+            exit 1
+          else
+            echo "PASS: production image contains runtime dependencies only."
+          fi
+
+      - name: Trivy Container CVE Gate (CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "local/${{ matrix.name }}:ci"
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate CycloneDX SBOM (Syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: "local/${{ matrix.name }}:ci"
+          format: "cyclonedx-json"
+          output-file: "${{ matrix.name }}-sbom.cdx.json"
+
+      - name: Upload CycloneDX SBOM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: "${{ matrix.name }}-cyclonedx-sbom"
+          path: "${{ matrix.name }}-sbom.cdx.json"
+
+  runtime-hardening-smoke-test:
+    name: Live Compose Runtime & CIS Posture Verification
+    needs: build-scan-sbom
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Boot Hardened Compose Stack
+        run: docker compose up -d --build --wait
+
+      - name: Verify Edge Health & Non-Root / Read-Only Runtime Posture
+        run: |
+          curl -fsS http://127.0.0.1:8080/healthz
+          INFO=$(curl -fsS http://127.0.0.1:8080/api/v1/info)
+          echo "Runtime Posture Response: ${INFO}"
+          echo "${INFO}" | grep -q '"uid":10001'
+          echo "${INFO}" | grep -q '"non_root":true'
+          echo "${INFO}" | grep -q '"read_only_rootfs":true'
+
+      - name: Verify Root Filesystem Blocks Writes (CIS 5.12)
+        run: |
+          if docker compose exec -T api-python touch /etc/write-test 2>/dev/null; then
+            echo "ERROR: Root filesystem was writable!"
+            exit 1
+          else
+            echo "PASS: Root filesystem is strictly read-only."
+          fi
+
+      - name: Tear Down Stack
+        if: always()
+        run: docker compose down -v
