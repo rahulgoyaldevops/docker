@@ -1,5 +1,6 @@
+# Strict Dockerfile linting rules
 failure-threshold: warning
 trustedRegistries:
   - docker.io
 ignored:
-  - DL3008
+  - DL3008  # apt-get upgrade intentionally fetches latest security patches for base OS
